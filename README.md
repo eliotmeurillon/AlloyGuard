@@ -1,129 +1,46 @@
-# AlloyWatch
+# AlloyGuard
 
-**Low-latency Rust EVM indexer & real-time DeFi telemetry engine with deterministic reorg handling and an IBM Carbon observability console.**
+AlloyGuard gives an AI agent a way to check an Ethereum transaction before asking a wallet to sign it. The agent sends a proposed call over the Model Context Protocol (MCP). A Rust server executes it in an isolated `revm` instance, evaluates the observed effects against a TOML policy, and returns `ALLOW` or `DENY` with an audit receipt. The calling application owns the signing decision.
 
-AlloyWatch ingests live EVM block and event streams over WebSocket, maintains a bounded 12-block ring buffer to deterministically roll back chain reorganizations, decodes ERC-20 and Uniswap v3/v4 transactions on the fly, and broadcasts verified state transitions and reversible DeFi signals to NATS JetStream and a high-density IBM Carbon console (`g100`).
+## Run the offline demo
 
----
+From the repository root, use a current stable Rust toolchain with Cargo. The first build downloads the locked dependencies. The demo uses a funded sender and mock ERC-20 contracts in memory, so it runs without a wallet or RPC credentials.
 
-## Architecture
-
-```mermaid
-flowchart LR
-    subgraph Sources["1. Block & Log Sources (BlockSource Trait)"]
-        RPC["EVM RPC Node<br/>(Alchemy / PublicNode WSS)<br/>newHeads + eth_getLogs"]
-        SIM["SimulatedReorgSource /<br/>mock_rpc (E2E Harness)"]
-    end
-
-    subgraph Core["2. AlloyWatch Rust Indexer (Tokio + Axum)"]
-        DEC["Zero-Alloc ABI Decoder<br/>(alloy-sol-types)<br/>ERC-20 · Uniswap v3/v4"]
-        JRN["Deterministic Reorg Engine<br/>12-Block Ring Buffer<br/>Apply / Revert Transitions"]
-        SIG["Reversible DeFi Signals<br/>Price Impact · Liquidity · Arb<br/>(Undo Log Rollback)"]
-        DB[("SQLite Checkpoint<br/>(ALLOYWATCH_STATE_DIR)")]
-        API["Axum HTTP & WS Server<br/>/snapshot · /decoded · /ws/v1"]
-
-        DEC --> JRN
-        JRN <--> SIG
-        JRN <--> DB
-        JRN --> API
-    end
-
-    subgraph Delivery["3. Hybrid Streaming & Observability"]
-        NATS["NATS JetStream<br/>Stream: ALLOYWATCH<br/>blocks · events.v1 · signals.v1"]
-        CONS["IBM Carbon Console (g100)<br/>React + Strict TypeScript<br/>(256-Transition Bounded View)"]
-        EXT["Downstream Consumers<br/>(Trading Bots / AlloyGuard)"]
-
-        JRN --> NATS
-        NATS --> EXT
-        API <--> CONS
-    end
-
-    RPC --> DEC
-    SIM --> DEC
+```sh
+cargo test --locked --test integration_tests
 ```
 
-### Core Components
+Two tests make a useful walkthrough. `integration_allow_nominal_usdc_transfer` transfers 250 mock USDC, decodes the transfer log, and checks for `ALLOW`. `integration_mcp_stdio_end_to_end` starts the actual server, discovers its tools, submits an unlimited approval, checks for `DENY` and the `block_unlimited_approvals` violation, then retrieves the matching receipt by ID. [Walk through the assertions](tests/integration_tests.rs).
 
-| Layer | Implementation | Verification |
-| :--- | :--- | :--- |
-| **Async Ingestion & Decoding** | Swappable `BlockSource` trait (`SimulatedReorgSource` & `AlloyWsSource`), `blockHash`-filtered logs, ERC-20 + Uniswap v3/v4 ABI decoding (`alloy-sol-types`), per-block `decode_us` telemetry | `tests/ingestion.rs`, `tests/decode.rs`, `tests/metrics.rs` |
-| **Deterministic Reorg Engine** | 12-block canonical ring buffer, parent/height validation, reverse-order orphan rollback (`apply` / `revert` compensating transitions), durable SQLite checkpoint (`ALLOYWATCH_STATE_DIR`), fail-stop protection on deep forks (>12 blocks) | `tests/journal.rs`, `tests/e2e/acceptance.sh` |
-| **Reversible DeFi Signals** | Real-time detection of `LiquidityChange`, `PriceImpact` (bps), and cross-pool `ArbitrageSpread` with an undo-log rollback mechanism during chain reorganizations | `tests/signals.rs` |
-| **Hybrid Delivery & Console** | NATS JetStream (`ALLOYWATCH` stream: `alloywatch.blocks`, `alloywatch.events.v1`, `alloywatch.signals.v1`), bounded `/snapshot` & `/ws/v1` (256 transitions), strict TypeScript React + IBM Carbon (`g100`) console | `tests/broker.rs`, `tests/e2e/load_recovery.sh`, `console/tests/*` |
+## Connect an MCP client
 
----
-
-## Benchmarks & Qualification
-
-Measured in `--release` profile on the versioned load corpus (`tests/fixtures/evm/load_corpus.json`: 35 blocks, 280 events, 318 cumulative transitions across 3 accelerating waves) on Apple M4 (10-core, 24 GB RAM) — full details in [`docs/superpowers/reports/2026-11-24-qualification-report.md`](docs/superpowers/reports/2026-11-24-qualification-report.md):
-
-| Metric | Measured Result |
-| :--- | :--- |
-| **Block Decode Latency (`p50` / `p95` / `p99`)** | **`13 µs`** / **`31 µs`** / **`36 µs`** |
-| **Sustained Event Throughput** | **`230.1 events/s`** (318 transitions in `1,217 ms`) |
-| **Indexer Memory Footprint (RSS)** | **`17.9 MB`** |
-| **JetStream Consumer Lag (Final / Peak)** | **`0 / 0 messages`** (`seq 318/318`) |
-| **Bounded State Windows** | `12` canonical blocks · `256` journal transitions · `50` DOM rows |
-
----
-
-## Quickstart
-
-### Prerequisites
-
-- **Rust** (Cargo, Edition 2024)
-- **.NET 10 SDK** & **.NET Aspire CLI** (`aspire`)
-- **Node.js 22.12+** & `npm`
-- **Docker** (or compatible container runtime for NATS JetStream)
-
-### 1. Local Simulation Mode (Default)
-
-Runs the deterministic fork scenario (`A100 → A101 → A102`, reorg rollback `A102, A101`, canonical convergence `A100 → B101 → B102`) across NATS JetStream and the IBM Carbon console:
-
-```bash
-aspire start
+```sh
+cargo build --release --locked
 ```
 
-Open the **console** HTTP endpoint shown in the Aspire dashboard. Replay the scenario anytime with `aspire resource indexer restart` or stop the stack with `aspire stop`.
+Configure a local **stdio** server in your MCP client. Set the executable to the absolute path of `target/release/alloyguard` and pass `--policy` followed by the absolute path of `policy.toml`. The checked-in [OpenCode configuration](opencode.json) shows the equivalent environment-variable setup. Replace its two machine-specific paths with your checkout paths. The server exchanges JSON-RPC on stdout and writes diagnostic logs to stderr.
 
-### 2. Live EVM RPC Mode (Base Mainnet)
+| Tool | What to inspect |
+| --- | --- |
+| `inspect_policy` | Active limits, allowed contracts, policy hash, and simulation backend |
+| `simulate_tx` | Execution status, gas used, internal calls, and decoded ERC-20 transfers and approvals |
+| `evaluate_policy` | Decision, violated rules, and the SHA-256 audit receipt |
+| `audit_trail` | Recent receipts or the receipt matching an `audit_id` |
 
-Configure your WebSocket RPC endpoint in Aspire user secrets and point the registry to `config/registry-base.json` (pre-configured with Base Mainnet Uniswap v3 WETH/USDC and USDC/cbBTC pools):
+To try the denial interactively, call `evaluate_policy` with these tool arguments. The calldata requests an unlimited allowance on the seeded mock USDC contract. The server supplies the funded sender when `from` is omitted.
 
-```bash
-dotnet user-secrets set "Parameters:evm-ws-url" "wss://[base-mainnet.g.alchemy.com/v2/YOUR_API_KEY](https://base-mainnet.g.alchemy.com/v2/YOUR_API_KEY)"
-BLOCK_SOURCE=rpc EVM_CHAIN_ID=8453 EVM_REGISTRY_PATH=config/registry-base.json aspire start
+```json
+{
+  "to": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+  "data": "0x095ea7b30000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}
 ```
 
-### 3. Deep-Fork Recovery (> 12 Blocks)
+## Design decisions
 
-If an upstream fork exceeds the 12-block canonical window, the indexer halts cleanly (*fail-stop*, `resynchronization required`) without corrupting the last validated SQLite state:
+- **Inspect execution effects.** A call to an allowed proxy can reach a second contract. The simulator captures internal `CALL` and `DELEGATECALL` targets and decodes token logs. The policy engine can deny an unlisted target even when the outer call succeeds. [Simulator](src/simulator.rs) · [Policy evaluator](src/policy.rs)
+- **Keep amounts explicit.** The sample policy caps native value at 1 ETH and applies one token limit of 1,000,000,000 raw units. That equals 1,000 tokens at six decimals. Its human-readable value changes with token precision. [Default policy](policy.toml)
+- **Choose the state source.** The seeded sandbox makes the demo repeatable. Passing `--rpc-url` or setting `ALLOYGUARD_RPC_URL` enables reads from an HTTP Ethereum RPC endpoint at `latest`. Each simulation gets isolated state, and a changing chain head can change a later result. [Server startup](src/main.rs)
+- **Keep the receipt boundary visible.** Each evaluation records a deterministic receipt in process memory. An MCP client that needs history across restarts must persist the returned receipts. [MCP handlers](src/mcp.rs)
 
-1. Stop the indexer (`aspire resource indexer stop`).
-2. Reset or archive `ALLOYWATCH_STATE_DIR` (defaults to `indexer/.alloywatch`).
-3. Restart the indexer against a synced RPC node; a fresh `run_id` is issued and connected `/ws/v1` consoles automatically resynchronize via full snapshot.
-
----
-
-## Verification & Qualification Suite
-
-```bash
-# 1. Rust unit & integration tests (engine, ingestion, decoding, journal, signals, metrics)
-cargo test --locked --manifest-path indexer/Cargo.toml
-
-# 2. NATS JetStream broker integration test (requires Docker)
-cargo test --locked --manifest-path indexer/Cargo.toml --test broker -- --ignored
-
-# 3. Strict TypeScript console: typecheck, unit tests, production build & Playwright UI tests
-npm ci --prefix console
-npm run typecheck --prefix console
-npm test --prefix console
-npm run build --prefix console
-(cd console && npx playwright test)
-
-# 4. End-to-end acceptance (2 Carbon browsers + JetStream consumer converging across mid-rollback restart)
-bash tests/e2e/acceptance.sh
-
-# 5. Load saturation, slow-client snapshot recovery & deep-fork qualification report
-bash tests/e2e/load_recovery.sh
-```
+Run `cargo test --locked` for the full suite, including simulation isolation, ERC-20 decoding, policy decisions, and the stdio exchange.
