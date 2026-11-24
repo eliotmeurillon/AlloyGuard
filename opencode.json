@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "alloyguard": {
+      "type": "local",
+      "command": [
+        "/usr/bin/env",
+        "ALLOYGUARD_POLICY=/Users/eliot/Developer/AlloyProject/AlloyGuard/policy.toml",
+        "/Users/eliot/Developer/AlloyProject/AlloyGuard/target/release/alloyguard"
+      ]
+    }
+  }
+}
