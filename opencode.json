@@ -5,8 +5,8 @@
       "type": "local",
       "command": [
         "/usr/bin/env",
-        "ALLOYGUARD_POLICY=/Users/eliot/Developer/AlloyProject/AlloyGuard/policy.toml",
-        "/Users/eliot/Developer/AlloyProject/AlloyGuard/target/release/alloyguard"
+        "ALLOYGUARD_POLICY=policy.toml",
+        "./target/release/alloyguard"
       ]
     }
   }
