@@ -1,7 +1,8 @@
-# AlloyGuard Security Policy (Delivery 1)
+# AlloyGuard Security Policy
 # Pre-execution deterministic firewall rules for EVM transactions.
 
-# Whitelisted contract addresses allowed as transaction targets and ERC-20 token emitters.
+# Whitelisted contract addresses allowed as transaction targets, internal sub-call targets,
+# and ERC-20 token emitters.
 allowed_contracts = [
   "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", # Sandbox Mock USDC (6 decimals)
   "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", # Sandbox Mock WETH (18 decimals)
@@ -15,3 +16,6 @@ max_token_amount = "1000000000"
 
 # Block any ERC-20 approve() with uint256::MAX (unlimited token spending approval)
 block_unlimited_approvals = true
+
+# Deep-inspect internal EVM CALL / DELEGATECALL targets against allowed_contracts
+inspect_internal_calls = true

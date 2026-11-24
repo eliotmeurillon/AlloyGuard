@@ -1,7 +1,8 @@
 use alloy::primitives::{Bytes, U256};
 use alloy::sol_types::SolCall;
 use alloyguard::erc20::{
-    IERC20, DEFAULT_RECIPIENT, DEFAULT_SENDER, UNLISTED_TOKEN_ADDRESS, USDC_ADDRESS,
+    balance_slot, proxy_forwarder_runtime_bytecode, IERC20, DEFAULT_RECIPIENT, DEFAULT_SENDER,
+    PROXY_ADDRESS, UNLISTED_TOKEN_ADDRESS, USDC_ADDRESS,
 };
 use alloyguard::policy::{PolicyConfig, PolicyDecision, PolicyEngine};
 use alloyguard::simulator::{
@@ -19,12 +20,28 @@ fn load_repo_policy() -> PolicyEngine {
     PolicyEngine::new(config)
 }
 
+fn proxy_policy(inspect_internal_calls: bool) -> PolicyEngine {
+    let cfg = PolicyConfig::from_toml_str(&format!(
+        r#"
+        allowed_contracts = [
+            "{USDC_ADDRESS:?}",
+            "{PROXY_ADDRESS:?}",
+        ]
+        max_value_wei = "1000000000000000000"
+        max_token_amount = "1000000000"
+        block_unlimited_approvals = true
+        inspect_internal_calls = {inspect_internal_calls}
+        "#
+    ))
+    .expect("valid proxy policy TOML");
+    PolicyEngine::new(cfg)
+}
+
 #[test]
 fn integration_allow_nominal_usdc_transfer() {
     let simulator = EvmSimulator::new(SandboxState::default_seeded());
     let engine = load_repo_policy();
 
-    // 250 USDC (6 decimals) — well within max_token_amount (1,000 USDC)
     let amount = U256::from(250_000_000u64);
     let calldata = IERC20::transferCall {
         to: DEFAULT_RECIPIENT,
@@ -47,7 +64,13 @@ fn integration_allow_nominal_usdc_transfer() {
 
     let eval = engine.evaluate(&tx, &sim);
     assert_eq!(eval.decision, PolicyDecision::Allow);
-    assert!(eval.violations.is_empty(), "expected no violations: {:?}", eval.violations);
+    assert!(
+        eval.violations.is_empty(),
+        "expected no violations: {:?}",
+        eval.violations
+    );
+    assert_eq!(eval.audit_receipt.audit_id.len(), 64);
+    assert_eq!(eval.audit_receipt.policy_hash, engine.policy_hash());
 }
 
 #[test]
@@ -173,6 +196,116 @@ fn integration_deny_unlimited_erc20_approval() {
     );
 }
 
+#[test]
+fn integration_deny_whitelisted_proxy_calling_unlisted_contract() {
+    // Offline test: PROXY_ADDRESS is whitelisted in allowed_contracts, but internally executes
+    // a CALL to UNLISTED_TOKEN_ADDRESS. Deep inspection must detect the sub-call and DENY.
+    let mut sandbox = SandboxState::default_seeded();
+    sandbox.deploy_contract(
+        PROXY_ADDRESS,
+        proxy_forwarder_runtime_bytecode(UNLISTED_TOKEN_ADDRESS, false),
+    );
+    sandbox.set_storage(
+        UNLISTED_TOKEN_ADDRESS,
+        balance_slot(PROXY_ADDRESS),
+        U256::from(1_000_000u64),
+    );
+
+    let simulator = EvmSimulator::new(sandbox);
+    let engine = proxy_policy(true);
+
+    let calldata = IERC20::transferCall {
+        to: DEFAULT_RECIPIENT,
+        value: U256::from(100_000u64),
+    }
+    .abi_encode();
+
+    let tx = TxRequest {
+        from: DEFAULT_SENDER,
+        to: PROXY_ADDRESS,
+        value_wei: U256::ZERO,
+        data: Bytes::from(calldata),
+        gas_limit: DEFAULT_GAS_LIMIT,
+    };
+
+    let sim = simulator.simulate(&tx).expect("proxy simulation succeeds");
+    assert_eq!(sim.status, ExecutionStatus::Success);
+    assert_eq!(sim.internal_calls.len(), 1);
+    assert_eq!(sim.internal_calls[0].caller, PROXY_ADDRESS);
+    assert_eq!(sim.internal_calls[0].target, UNLISTED_TOKEN_ADDRESS);
+    assert_eq!(sim.internal_calls[0].call_type, "CALL");
+
+    let eval = engine.evaluate(&tx, &sim);
+    assert_eq!(eval.decision, PolicyDecision::Deny);
+    assert!(
+        eval.violations
+            .iter()
+            .any(|v| v.rule == "internal_call_not_allowed"),
+        "expected internal_call_not_allowed violation, got {:?}",
+        eval.violations
+    );
+}
+
+#[test]
+fn integration_deny_whitelisted_proxy_delegatecall_to_unlisted_contract() {
+    // Offline test: PROXY_ADDRESS is whitelisted, and uses DELEGATECALL into UNLISTED_TOKEN_ADDRESS.
+    // Because logs under DELEGATECALL emit from PROXY_ADDRESS (which IS whitelisted), ONLY the
+    // revm::Inspector deep call tracer can catch the unauthorized implementation target!
+    let mut sandbox = SandboxState::default_seeded();
+    sandbox.deploy_contract(
+        PROXY_ADDRESS,
+        proxy_forwarder_runtime_bytecode(UNLISTED_TOKEN_ADDRESS, true),
+    );
+    sandbox.set_storage(
+        PROXY_ADDRESS,
+        balance_slot(DEFAULT_SENDER),
+        U256::from(1_000_000u64),
+    );
+
+    let simulator = EvmSimulator::new(sandbox);
+    let calldata = IERC20::transferCall {
+        to: DEFAULT_RECIPIENT,
+        value: U256::from(100_000u64),
+    }
+    .abi_encode();
+
+    let tx = TxRequest {
+        from: DEFAULT_SENDER,
+        to: PROXY_ADDRESS,
+        value_wei: U256::ZERO,
+        data: Bytes::from(calldata),
+        gas_limit: DEFAULT_GAS_LIMIT,
+    };
+
+    let sim = simulator
+        .simulate(&tx)
+        .expect("delegatecall proxy simulation succeeds");
+    assert_eq!(sim.status, ExecutionStatus::Success);
+    assert_eq!(sim.internal_calls.len(), 1);
+    assert_eq!(sim.internal_calls[0].target, UNLISTED_TOKEN_ADDRESS);
+    assert_eq!(sim.internal_calls[0].call_type, "DELEGATECALL");
+
+    // With inspect_internal_calls = true -> DENIED!
+    let strict_engine = proxy_policy(true);
+    let strict_eval = strict_engine.evaluate(&tx, &sim);
+    assert_eq!(strict_eval.decision, PolicyDecision::Deny);
+    assert!(strict_eval
+        .violations
+        .iter()
+        .any(|v| v.rule == "internal_call_not_allowed"));
+
+    // With inspect_internal_calls = false -> ALLOWED (proves the toggle controls deep inspection)
+    let permissive_engine = proxy_policy(false);
+    let permissive_eval = permissive_engine.evaluate(&tx, &sim);
+    assert_eq!(permissive_eval.decision, PolicyDecision::Allow);
+
+    // Audit IDs must differ when policy & verdict differ
+    assert_ne!(
+        strict_eval.audit_receipt.audit_id,
+        permissive_eval.audit_receipt.audit_id
+    );
+}
+
 #[tokio::test]
 async fn integration_mcp_stdio_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_alloyguard");
@@ -197,7 +330,9 @@ async fn integration_mcp_stdio_end_to_end() {
         stdin.flush().await.unwrap();
     }
 
-    async fn read_msg(reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) -> Value {
+    async fn read_msg(
+        reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> Value {
         let line = reader
             .next_line()
             .await
@@ -235,7 +370,7 @@ async fn integration_mcp_stdio_end_to_end() {
     )
     .await;
 
-    // 2. List tools
+    // 2. List tools (must include audit_trail)
     send_msg(
         &mut stdin,
         &json!({
@@ -254,6 +389,7 @@ async fn integration_mcp_stdio_end_to_end() {
     assert!(tool_names.contains(&"simulate_tx"));
     assert!(tool_names.contains(&"evaluate_policy"));
     assert!(tool_names.contains(&"inspect_policy"));
+    assert!(tool_names.contains(&"audit_trail"));
 
     // 3. Call inspect_policy
     send_msg(
@@ -275,9 +411,20 @@ async fn integration_mcp_stdio_end_to_end() {
         .expect("inspect_policy text");
     let inspect_json: Value = serde_json::from_str(inspect_text).unwrap();
     assert_eq!(inspect_json["policy"]["block_unlimited_approvals"], true);
-    assert_eq!(inspect_json["sandbox"]["tokens"].as_array().unwrap().len(), 3);
+    assert_eq!(inspect_json["policy"]["inspect_internal_calls"], true);
+    assert_eq!(
+        inspect_json["policy"]["policy_hash"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        inspect_json["simulation_mode"]["mode"],
+        "in_memory_sandbox"
+    );
 
-    // 4. Call evaluate_policy with unlimited approval -> DENY
+    // 4. Call evaluate_policy with unlimited approval -> DENY + SHA-256 audit receipt
     let unlimited_approve = format!(
         "0x{}",
         alloy::hex::encode(
@@ -312,7 +459,39 @@ async fn integration_mcp_stdio_end_to_end() {
         .expect("evaluate_policy text");
     let eval_json: Value = serde_json::from_str(eval_text).unwrap();
     assert_eq!(eval_json["decision"], "DENY");
-    assert_eq!(eval_json["violations"][0]["rule"], "block_unlimited_approvals");
+    assert_eq!(
+        eval_json["violations"][0]["rule"],
+        "block_unlimited_approvals"
+    );
+    let audit_id = eval_json["audit_receipt"]["audit_id"]
+        .as_str()
+        .expect("audit_id present");
+    assert_eq!(audit_id.len(), 64);
+
+    // 5. Query audit_trail by audit_id and verify receipt matches
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "audit_trail",
+                "arguments": {
+                    "audit_id": audit_id
+                }
+            }
+        }),
+    )
+    .await;
+    let audit_resp = read_msg(&mut reader).await;
+    let audit_text = audit_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("audit_trail text");
+    let audit_json: Value = serde_json::from_str(audit_text).unwrap();
+    assert_eq!(audit_json["total_recorded"], 1);
+    assert_eq!(audit_json["receipts"][0]["audit_id"], audit_id);
+    assert_eq!(audit_json["receipts"][0]["decision"], "DENY");
 
     drop(stdin);
     let _ = child.wait().await;

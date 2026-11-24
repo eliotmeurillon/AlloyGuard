@@ -18,6 +18,7 @@ sol! {
 /// Deterministic pre-seeded sandbox addresses.
 pub const DEFAULT_SENDER: Address = address!("1111111111111111111111111111111111111111");
 pub const DEFAULT_RECIPIENT: Address = address!("2222222222222222222222222222222222222222");
+pub const PROXY_ADDRESS: Address = address!("3333333333333333333333333333333333333333");
 pub const USDC_ADDRESS: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
 pub const WETH_ADDRESS: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 /// Deployed mock ERC-20 intentionally omitted from default `allowed_contracts` for DENY testing.
@@ -84,6 +85,11 @@ impl EvmAsm {
     fn push32(&mut self, word: B256) {
         self.code.push(0x7f); // PUSH32
         self.code.extend_from_slice(word.as_slice());
+    }
+
+    fn push20(&mut self, addr: Address) {
+        self.code.push(0x73); // PUSH20
+        self.code.extend_from_slice(addr.as_slice());
     }
 
     fn label(&mut self, name: &'static str) {
@@ -315,6 +321,59 @@ pub fn erc20_runtime_bytecode() -> Bytes {
     a.push1(0x20);
     a.push1(0x00);
     a.op(0xf3); // RETURN(0, 32)
+
+    a.finalize()
+}
+
+/// Returns minimal real EVM proxy runtime bytecode that forwards all calldata to `target`
+/// using either `CALL` (`use_delegatecall == false`) or `DELEGATECALL` (`use_delegatecall == true`)
+/// and bubbles up the return data or revert data.
+pub fn proxy_forwarder_runtime_bytecode(target: Address, use_delegatecall: bool) -> Bytes {
+    let mut a = EvmAsm::new();
+
+    // CALLDATACOPY(destOffset=0, offset=0, size=CALLDATASIZE)
+    a.op(0x36); // CALLDATASIZE
+    a.push1(0x00);
+    a.push1(0x00);
+    a.op(0x37); // CALLDATACOPY
+
+    if use_delegatecall {
+        // DELEGATECALL(gas, address, argsOffset, argsSize, retOffset, retSize)
+        a.push1(0x00); // retSize
+        a.push1(0x00); // retOffset
+        a.op(0x36); // CALLDATASIZE (argsSize)
+        a.push1(0x00); // argsOffset
+        a.push20(target);
+        a.op(0x5a); // GAS
+        a.op(0xf4); // DELEGATECALL
+    } else {
+        // CALL(gas, address, value, argsOffset, argsSize, retOffset, retSize)
+        a.push1(0x00); // retSize
+        a.push1(0x00); // retOffset
+        a.op(0x36); // CALLDATASIZE (argsSize)
+        a.push1(0x00); // argsOffset
+        a.push1(0x00); // value = 0
+        a.push20(target);
+        a.op(0x5a); // GAS
+        a.op(0xf1); // CALL
+    }
+
+    // Copy return data to memory[0..returndatasize]
+    a.op(0x3d); // RETURNDATASIZE
+    a.push1(0x00);
+    a.push1(0x00);
+    a.op(0x3e); // RETURNDATACOPY
+
+    // Stack still holds [success]
+    a.jumpi("ok");
+    a.op(0x3d); // RETURNDATASIZE
+    a.push1(0x00);
+    a.op(0xfd); // REVERT
+
+    a.label("ok");
+    a.op(0x3d); // RETURNDATASIZE
+    a.push1(0x00);
+    a.op(0xf3); // RETURN
 
     a.finalize()
 }
